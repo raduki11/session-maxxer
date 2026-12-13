@@ -1,11 +1,11 @@
 #!/bin/bash
 #
-# SessionMaxxer v2 — start a fresh Claude Code / Codex 5-hour window the
-# moment the previous one resets.
+# SessionMaxxer v2 — start a fresh Claude Code / Codex / Antigravity 5-hour
+# window the moment the previous one resets.
 #
 # Per tool, independently:
 #   1. Read the tool's real 5-hour window (used %, reset time) from the same
-#      usage endpoint the tool itself uses. No guessing with fixed timers.
+#      usage endpoint/CLI the tool itself uses. No guessing with fixed timers.
 #   2. No window running (reset time passed, or 0% used with the full 5 h
 #      left)? Send one tiny ping so a new window starts now.
 #   3. Window running? Remember its reset time and come back right after it.
@@ -21,7 +21,7 @@
 #   sudo ./sessionmaxxer.sh enable-wake   optional: allow wakes with the lid closed
 #   ./sessionmaxxer.sh check              show what each tool reports (no pings)
 #   ./sessionmaxxer.sh status             agent state, windows, next wake, log
-#   ./sessionmaxxer.sh run-now            ping both tools right now
+#   ./sessionmaxxer.sh run-now [tool...]  ping all (or named) tools right now
 #   ./sessionmaxxer.sh uninstall          remove the agent (no sudo)
 #   sudo ./sessionmaxxer.sh disable-wake  remove the wake permission
 #   sudo ./sessionmaxxer.sh remove-old    remove the v1 root LaunchDaemon
@@ -30,6 +30,7 @@ set -u
 
 LABEL="com.sessionmaxxer.agent"
 MESSAGE="Reply with just: ok"
+TOOLS=(claude codex agy_gemini agy_3p)
 
 TICK_SEC=60           # launchd cadence
 REFRESH_SEC=7200      # while awake, re-read usage at least this often. Kept low-frequency on purpose:
@@ -57,11 +58,14 @@ PMSET="/usr/bin/pmset"
 # Defaults; $CONF (written by install) overrides them.
 CLAUDE_BIN=""
 CODEX_BIN=""
+AGY_BIN=""
 JQ="/usr/bin/jq"
 SM_PATH=""
-CLAUDE_MODEL="haiku"   # cheapest model; any message starts the window
-CODEX_MODEL=""         # empty = whatever ~/.codex/config.toml uses
-CODEX_EFFORT="low"     # reasoning effort for the ping; a one-word reply needs no thinking
+CLAUDE_MODEL="haiku"                      # cheapest model; any message starts the window
+CODEX_MODEL=""                            # empty = whatever ~/.codex/config.toml uses
+CODEX_EFFORT="low"                        # reasoning effort for the ping; a one-word reply needs no thinking
+AGY_GEMINI_MODEL="gemini-4-hydrogen-low"  # cheapest Gemini model in Antigravity ("off" to skip)
+AGY_3P_MODEL="claude-sonnet-5-5-low"      # cheapest Claude/GPT model in Antigravity ("off" to skip)
 if [ "$(id -u)" -ne 0 ] && [ -f "$CONF" ]; then . "$CONF"; fi
 
 # ---------------------------------------------------------------------------
@@ -92,7 +96,7 @@ with_timeout() {
   local start; start=$(now)
   "$@" &
   local pid=$!
-  ( sleep "$CLI_TIMEOUT"; kill -TERM "$pid" 2>/dev/null ) &
+  ( sleep "$CLI_TIMEOUT" & local spid=$!; trap 'kill -TERM "$spid" 2>/dev/null; exit 0' TERM; wait "$spid"; kill -TERM "$pid" 2>/dev/null ) >/dev/null 2>&1 &
   local killer=$! rc=0
   wait "$pid" 2>/dev/null || rc=$?
   kill -TERM "$killer" 2>/dev/null; wait "$killer" 2>/dev/null
@@ -204,12 +208,74 @@ fetch_codex_from_sessions() {
   U_SRC="Codex session log"; U_ERR=""
 }
 
+AGY_USAGE_CACHED=0
+AGY_USAGE_JSON=""
+AGY_USAGE_ERR=""
+
+fetch_agy_usage() {
+  if [ "$AGY_USAGE_CACHED" = 1 ]; then
+    [ -z "$AGY_USAGE_ERR" ]
+    return $?
+  fi
+  AGY_USAGE_CACHED=1; AGY_USAGE_JSON=""; AGY_USAGE_ERR=""
+  local bin; bin="$(tool_bin agy_gemini)"
+  [ -n "$bin" ] && [ -x "$bin" ] || { AGY_USAGE_ERR="agy not found (re-run install)"; return 1; }
+  mkdir -p "$WORK"
+  local errf out err rc=0 st msg
+  errf="$(mktemp)"
+  out="$(cd "$WORK" && with_timeout "$bin" usage --json </dev/null 2>"$errf")" || rc=$?
+  err="$(cat "$errf" 2>/dev/null)"; rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then
+    AGY_USAGE_ERR="agy usage failed (rc=$rc): $(oneline "${err:-$out}" 150)"
+    return 1
+  fi
+  st="$(printf '%s' "$out" | "$JQ" -r '.status // empty' 2>/dev/null)"
+  if [ "$st" != "SUCCESS" ]; then
+    msg="$(printf '%s' "$out" | "$JQ" -r '.error // .response // empty' 2>/dev/null)"
+    AGY_USAGE_ERR="agy usage error (${st:-invalid JSON}): $(oneline "${msg:-$out}" 150)"
+    return 1
+  fi
+  AGY_USAGE_JSON="$out"
+}
+
+fetch_agy_bucket() { # fetch_agy_bucket <bucket-id>
+  U_PCT=0; U_RESET=0; U_WINDOW=$WINDOW_SEC; U_SRC=""; U_ERR=""
+  local id="$1" parsed
+  if ! fetch_agy_usage; then
+    U_ERR="$AGY_USAGE_ERR"
+    return 1
+  fi
+  parsed="$(printf '%s' "$AGY_USAGE_JSON" | "$JQ" -r --arg id "$id" --argjson w "$WINDOW_SEC" '
+      first(.command.data.groups[]?.buckets[]? | select(.id == $id)) // empty
+      | (if has("remaining_fraction") then .remaining_fraction
+         elif ((.reset_time // "") != "") then 0
+         else 1 end) as $rem
+      | ([0, ([1, $rem] | min)] | max) as $clamped
+      | [ (((1 - $clamped) * 1000 | round) / 10),
+          ((.reset_time // "") | if . == "" then 0
+             else (sub("\\.[0-9]+"; "") | sub("(\\+00:00|Z)$"; "Z") | fromdateiso8601) end),
+          $w ]
+      | @tsv' 2>/dev/null)"
+  [ -n "$parsed" ] || { U_ERR="bucket '$id' not found in agy usage output"; return 1; }
+  set_from_tsv "$parsed"; U_SRC="agy usage"
+}
+
+fetch_agy_gemini() { fetch_agy_bucket "gemini-5h"; }
+fetch_agy_3p()     { fetch_agy_bucket "3p-5h"; }
+
+is_zero_pct() {
+  case "${1:-}" in
+    0|0.0|0.00) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # true when no 5-hour window is running
 needs_ping() {
   local n; n=$(now)
   [ "$U_RESET" -le "$n" ] && return 0
   # idle state: 0% used and the full window still ahead (the timer isn't really running)
-  if [ "${U_PCT%%.*}" -eq 0 ] 2>/dev/null && [ $(( U_RESET - n )) -ge $(( U_WINDOW - 120 )) ]; then
+  if is_zero_pct "$U_PCT" && [ $(( U_RESET - n )) -ge $(( U_WINDOW - 120 )) ]; then
     return 0
   fi
   return 1
@@ -234,8 +300,34 @@ ping_codex() {
   PING_OUT="$(cd "$WORK" && with_timeout "$CODEX_BIN" "${args[@]}" </dev/null 2>&1)"
 }
 
-tool_installed() { # claude|codex
-  if [ "$1" = claude ]; then [ -n "$CLAUDE_BIN" ]; else [ -n "$CODEX_BIN" ]; fi
+ping_agy() { # ping_agy <model>
+  local model="$1"
+  [ -n "$AGY_BIN" ] && [ -x "$AGY_BIN" ] || { PING_OUT="agy not found (re-run install)"; return 127; }
+  local args=(-p "$MESSAGE" --disable-slash-commands --output-format text --print-timeout "${CLI_TIMEOUT}s")
+  [ -n "$model" ] && args+=(--model "$model")
+  AGY_USAGE_CACHED=0
+  PING_OUT="$(cd "$WORK" && with_timeout "$AGY_BIN" "${args[@]}" </dev/null 2>&1)"
+}
+
+ping_agy_gemini() { ping_agy "$AGY_GEMINI_MODEL"; }
+ping_agy_3p()     { ping_agy "$AGY_3P_MODEL"; }
+
+tool_bin() { # claude|codex|agy_gemini|agy_3p -> configured or PATH binary
+  case "$1" in
+    claude)            echo "${CLAUDE_BIN:-$(command -v claude 2>/dev/null || true)}" ;;
+    codex)             echo "${CODEX_BIN:-$(command -v codex 2>/dev/null || true)}" ;;
+    agy_gemini|agy_3p) echo "${AGY_BIN:-$(command -v agy 2>/dev/null || true)}" ;;
+  esac
+}
+
+tool_installed() { # claude|codex|agy_gemini|agy_3p
+  case "$1" in
+    claude)     [ -n "$CLAUDE_BIN" ] ;;
+    codex)      [ -n "$CODEX_BIN" ] ;;
+    agy_gemini) [ -n "$AGY_BIN" ] && [ "$AGY_GEMINI_MODEL" != "off" ] ;;
+    agy_3p)     [ -n "$AGY_BIN" ] && [ "$AGY_3P_MODEL" != "off" ] ;;
+    *)          return 1 ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -244,7 +336,7 @@ tool_installed() { # claude|codex
 #   _due (when it's worth waking the Mac), _last_ping
 # ---------------------------------------------------------------------------
 
-handle() { # handle <claude|codex> <force 0|1>
+handle() { # handle <claude|codex|agy_gemini|agy_3p> <force 0|1>
   local t="$1" force="$2" n; n=$(now)
   tool_installed "$t" || return 0
   # After a wake, only re-check a tool whose last known window has ended;
@@ -307,7 +399,7 @@ schedule_wake() {
   can_wake || return 0
   local n t d target=0 cur
   n=$(now)
-  for t in claude codex; do
+  for t in "${TOOLS[@]}"; do
     tool_installed "$t" || continue
     d=$(get "${t}_due")
     if [ "$d" -gt "$n" ] && { [ "$target" = 0 ] || [ "$d" -lt "$target" ]; }; then target=$d; fi
@@ -342,21 +434,28 @@ cmd_tick() {
   mkdir -p "$STATE" "$WORK"; rotate_log
   [ -n "$SM_PATH" ] && export PATH="$SM_PATH"
 
-  local n last force=0
+  local n last force=0 due=0 t
   n=$(now); last=$(get last_tick)
   if [ $(( n - last )) -gt $(( TICK_SEC * 3 )) ]; then
     force=1   # first run, or the Mac was asleep: re-check everything now
-    [ "$last" -gt 0 ] && log "awake after $(( (n - last) / 60 ))m — re-checking both"
+    [ "$last" -gt 0 ] && log "awake after $(( (n - last) / 60 ))m — re-checking tools"
   fi
   put last_tick "$n"
 
-  if [ "$force" = 0 ] && [ "$n" -lt "$(get claude_next)" ] && [ "$n" -lt "$(get codex_next)" ]; then
-    return 0   # nothing due: cheap exit
+  if [ "$force" = 1 ]; then
+    due=1
+  else
+    for t in "${TOOLS[@]}"; do
+      tool_installed "$t" || continue
+      if [ "$n" -ge "$(get "${t}_next")" ]; then due=1; break; fi
+    done
   fi
+  [ "$due" = 0 ] && return 0   # nothing due: cheap exit
 
   /usr/bin/caffeinate -i -w $$ &   # keep the Mac awake until this tick finishes
-  handle claude "$force"
-  handle codex "$force"
+  for t in "${TOOLS[@]}"; do
+    handle "$t" "$force"
+  done
   schedule_wake
   put last_tick "$(now)"   # a long tick (slow ping) shouldn't look like the Mac slept
 }
@@ -369,22 +468,26 @@ cmd_install() {
   [ "$(id -u)" -ne 0 ] || die "Run install without sudo:  ./sessionmaxxer.sh install"
   [ -f "$OLD_PLIST" ] && die "The old v1 root daemon is still installed. Remove it first:  sudo $0 remove-old"
 
-  local jq claude codex
+  local jq claude codex agy
   jq="$(command -v jq)" || die "jq not found (ships with macOS 15+, or: brew install jq)"
   claude="$(command -v claude || true)"
   codex="$(command -v codex || true)"
-  [ -n "$claude$codex" ] || die "Neither claude nor codex is on your PATH."
+  agy="$(command -v agy || true)"
+  [ -n "$claude$codex$agy" ] || die "None of claude, codex, or agy is on your PATH."
 
   mkdir -p "$APP_DIR" "$STATE" "$WORK" "$HOME/Library/LaunchAgents"
   install -m 755 "$0" "$BIN"
   {
     printf 'CLAUDE_BIN=%q\n' "$claude"
     printf 'CODEX_BIN=%q\n' "$codex"
+    printf 'AGY_BIN=%q\n' "$agy"
     printf 'JQ=%q\n' "$jq"
     printf 'SM_PATH=%q\n' "$PATH"
     printf 'CLAUDE_MODEL=%q\n' "$CLAUDE_MODEL"
     printf 'CODEX_MODEL=%q\n' "$CODEX_MODEL"
     printf 'CODEX_EFFORT=%q\n' "$CODEX_EFFORT"
+    printf 'AGY_GEMINI_MODEL=%q\n' "$AGY_GEMINI_MODEL"
+    printf 'AGY_3P_MODEL=%q\n' "$AGY_3P_MODEL"
   } > "$CONF"
 
   cat > "$PLIST" <<PLIST
@@ -418,9 +521,10 @@ PLIST
   echo "SessionMaxxer installed (runs as you, no root)."
   echo "  claude: ${claude:-not found — skipped}"
   echo "  codex : ${codex:-not found — skipped}"
+  echo "  agy   : ${agy:-not found — skipped}"
   echo
   echo "Next:"
-  echo "  ./sessionmaxxer.sh check                # confirm both windows can be read"
+  echo "  ./sessionmaxxer.sh check                # confirm windows can be read"
   echo "  sudo ./sessionmaxxer.sh enable-wake     # optional: also works with the lid closed"
   echo "  ./sessionmaxxer.sh status"
 }
@@ -481,9 +585,12 @@ cmd_remove_old() {
 }
 
 cmd_check() {
-  local t
-  for t in claude codex; do
-    if ! tool_installed "$t" && ! command -v "$t" >/dev/null 2>&1; then echo "$t: not installed"; continue; fi
+  local t bin
+  for t in "${TOOLS[@]}"; do
+    bin="$(tool_bin "$t")"
+    if [ -z "$bin" ]; then echo "$t: not installed"; continue; fi
+    if [ "$t" = agy_gemini ] && [ "$AGY_GEMINI_MODEL" = off ]; then echo "$t: disabled"; continue; fi
+    if [ "$t" = agy_3p ] && [ "$AGY_3P_MODEL" = off ]; then echo "$t: disabled"; continue; fi
     if "fetch_$t"; then
       printf '%s: %s%% used, window resets %s (via %s)' "$t" "$U_PCT" "$(when "$U_RESET")" "$U_SRC"
       if needs_ping; then echo "  -> no window running, would ping"; else echo "  -> window running"; fi
@@ -501,8 +608,8 @@ cmd_status() {
   if can_wake; then echo "  lid closed  : enabled"
   else echo "  lid closed  : off (optional: sudo ./sessionmaxxer.sh enable-wake)"; fi
   [ -f "$OLD_PLIST" ] && echo "  WARNING     : old v1 daemon still installed (sudo ./sessionmaxxer.sh remove-old)"
-  for t in claude codex; do
-    tool_installed "$t" || { echo "  $t      : not installed"; continue; }
+  for t in "${TOOLS[@]}"; do
+    tool_installed "$t" || { printf '  %-12s: not installed\n' "$t"; continue; }
     printf '  %-12s: window resets %s, last ping %s, next check %s\n' "$t" \
       "$(when "$(get "${t}_reset")")" "$(when "$(get "${t}_last_ping")")" "$(when "$(get "${t}_next")")"
   done
@@ -514,9 +621,26 @@ cmd_status() {
 
 cmd_run_now() {
   mkdir -p "$STATE" "$WORK"
+  local targets
+  if [ "$#" -gt 0 ]; then
+    targets=("$@")
+  else
+    targets=("${TOOLS[@]}")
+  fi
   local t n; n=$(now)
-  for t in claude codex; do
-    tool_installed "$t" || continue
+  for t in "${targets[@]}"; do
+    case "$t" in
+      claude|codex|agy_gemini|agy_3p) ;;
+      agy)
+        cmd_run_now agy_gemini agy_3p
+        continue
+        ;;
+      *) die "Unknown tool: $t (expected: ${TOOLS[*]}, agy)" ;;
+    esac
+    if ! tool_installed "$t"; then
+      [ "$#" -gt 0 ] && echo "$t: not installed"
+      continue
+    fi
     echo "Pinging $t..."
     if "ping_$t"; then
       log "$t: manual ping ok :: $(oneline "$PING_OUT")"; echo "  ok: $(oneline "$PING_OUT" 120)"
@@ -540,16 +664,16 @@ case "${1:-}" in
   remove-old)   cmd_remove_old ;;
   check)        cmd_check ;;
   status)       cmd_status ;;
-  run-now)      cmd_run_now ;;
+  run-now)      shift; if [ "$#" -gt 0 ]; then cmd_run_now "$@"; else cmd_run_now; fi ;;
   _tick)        cmd_tick ;;
   *)
-    echo "SessionMaxxer v2 — ping Claude Code & Codex the moment their 5-hour window resets"
+    echo "SessionMaxxer v2 — ping Claude Code, Codex & Antigravity when their 5-hour windows reset"
     echo
     echo "  ./sessionmaxxer.sh install            install the agent (no sudo)"
     echo "  sudo ./sessionmaxxer.sh enable-wake   optional: also works with the lid closed"
     echo "  ./sessionmaxxer.sh check              show what each tool reports (no pings)"
     echo "  ./sessionmaxxer.sh status             agent state, windows, next wake, log"
-    echo "  ./sessionmaxxer.sh run-now            ping both tools now"
+    echo "  ./sessionmaxxer.sh run-now [tool...]  ping all (or named) tools now"
     echo "  ./sessionmaxxer.sh uninstall          remove the agent"
     echo "  sudo ./sessionmaxxer.sh disable-wake  remove the wake permission"
     echo "  sudo ./sessionmaxxer.sh remove-old    remove the old v1 root daemon"
